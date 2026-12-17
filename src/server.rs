@@ -42,6 +42,12 @@ const PING_INTERVAL: Duration = Duration::from_secs(30);
 /// ...and the connection is dropped when it stays silent for this long, so a
 /// half-open link releases its connection permit instead of holding it forever.
 const IDLE_TIMEOUT: Duration = Duration::from_mins(2);
+/// A client may open the TCP socket but never finish the WebSocket upgrade.
+/// No authentication is required to reach the handshake, so without a bound
+/// such a connection would hold its permit forever (a slowloris that starves
+/// the gateway and bot out of the `max_connections` budget). A real client
+/// completes the upgrade in milliseconds, so this ceiling is generous.
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long startup keeps retrying a busy port, covering the overlap with a
 /// previous instance that is still flushing its final writes to PostgreSQL.
 /// Must stay above `SHUTDOWN_TIMEOUT` so a restart always lands after the old
@@ -164,9 +170,20 @@ async fn serve_connection(
         max_frame_size: Some(state.config.server.max_message_size),
         ..WebSocketConfig::default()
     };
-    let websocket = accept_async_with_config(stream, Some(websocket_config))
-        .await
-        .with_context(|| format!("websocket handshake with {peer} failed"))?;
+    // Bound the handshake itself: reaching this point needs no credential, so
+    // a client that opens the socket and never completes the upgrade must not
+    // keep its connection permit (see HANDSHAKE_TIMEOUT).
+    let websocket = match tokio::time::timeout(
+        HANDSHAKE_TIMEOUT,
+        accept_async_with_config(stream, Some(websocket_config)),
+    )
+    .await
+    {
+        Ok(result) => result.with_context(|| format!("websocket handshake with {peer} failed"))?,
+        Err(_) => {
+            anyhow::bail!("websocket handshake with {peer} timed out after {HANDSHAKE_TIMEOUT:?}")
+        }
+    };
 
     // Requests already carry a unique `id` (the SDK correlates by it), so we
     // can handle them concurrently instead of one-at-a-time. Split the socket
