@@ -136,6 +136,12 @@ SIGINT et SIGTERM déclenchent la même séquence :
    fermeture du pool PostgreSQL.
 6. Log `HorizonDB stopped` et sortie.
 
+Un arrêt n'est propre que si `HorizonDB stopped` suit `shutdown signal
+received` dans le log. Avant le 2026-12-25, l'étape 3 paniquait (`task … was
+cancelled`) dès qu'un client était connecté : le flush final ne tournait
+jamais et tout ce qui avait été écrit depuis le dernier flush périodique était
+perdu.
+
 Les étapes 4 et 5 tiennent dans un budget de **10 secondes**. Si PostgreSQL
 est bloqué ou si le flush final est trop gros, le serveur logue
 `graceful shutdown timed out; buffered writes may not have reached PostgreSQL`

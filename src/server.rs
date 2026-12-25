@@ -118,7 +118,7 @@ pub async fn run(state: Arc<AppState>) -> anyhow::Result<()> {
 
     // Cut live connections so no incoming writes race the final flush.
     connections.abort_all();
-    let _ = connections.join_all().await;
+    drain_aborted(&mut connections).await;
 
     let graceful = async {
         let active_sessions = state.sessions.active_sessions().await;
@@ -136,6 +136,20 @@ pub async fn run(state: Arc<AppState>) -> anyhow::Result<()> {
     }
     tracing::info!("HorizonDB stopped");
     Ok(())
+}
+
+/// Waits for every task of an aborted set. Not `JoinSet::join_all`: it
+/// panics on the first cancelled task, and a task aborted while its client
+/// is connected is always cancelled, so the final flush after it never ran
+/// (buffered writes lost on every stop with a client connected).
+async fn drain_aborted(set: &mut JoinSet<()>) {
+    while let Some(joined) = set.join_next().await {
+        if let Err(error) = joined
+            && error.is_panic()
+        {
+            tracing::error!(%error, "connection task panicked during shutdown");
+        }
+    }
 }
 
 async fn bind_with_retry(
@@ -355,6 +369,28 @@ async fn stats_loop(state: Arc<AppState>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn draining_aborted_connections_reaches_the_final_flush() {
+        let mut set = JoinSet::new();
+        for _ in 0..3 {
+            set.spawn(std::future::pending::<()>());
+        }
+        set.spawn(async {});
+        tokio::task::yield_now().await;
+        set.abort_all();
+        drain_aborted(&mut set).await;
+        assert!(set.is_empty());
+    }
+
+    #[tokio::test]
+    async fn join_all_would_have_panicked_on_the_same_set() {
+        let mut set = JoinSet::new();
+        set.spawn(std::future::pending::<()>());
+        set.abort_all();
+        let outcome = tokio::spawn(async move { set.join_all().await }).await;
+        assert!(outcome.is_err_and(|error| error.is_panic()));
+    }
 
     #[tokio::test]
     async fn bind_retries_until_previous_holder_releases_port() {
